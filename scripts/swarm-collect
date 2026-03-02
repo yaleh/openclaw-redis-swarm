@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""
+Redis Swarm Result Collector
+Runs on main instance to collect and aggregate results from worker instances.
+
+Usage:
+    swarm-collect --timeout 60              # Collect for 60 seconds
+    swarm-collect --task-id <uuid>          # Wait for specific task
+    swarm-collect --all                     # Show all collected results
+
+Examples:
+    swarm-collect --timeout 300             # Collect for 5 minutes
+    swarm-collect --task-id abc-123         # Wait for specific result
+"""
+
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from collections import defaultdict
+
+# Configuration
+REDIS_HOST = os.environ.get('REDIS_HOST', '172.21.0.9')
+REDIS_PORT = int(os.environ.get('REDIS_PORT', '6379'))
+RESULTS_CHANNEL = 'swarm:results'
+
+try:
+    import redis as redis_lib
+    HAS_REDIS = True
+except ImportError:
+    HAS_REDIS = False
+
+
+def log(msg: str):
+    """Log with timestamp."""
+    timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    print(f"[{timestamp}] {msg}", flush=True)
+
+
+def collect_results(timeout: int = 60, task_id: str = None):
+    """Collect results from Redis Pub/Sub."""
+    if not HAS_REDIS:
+        log("❌ Redis library not available")
+        return {}
+    
+    results_by_task = defaultdict(list)
+    start_time = time.time()
+    
+    try:
+        r = redis_lib.Redis(host=REDIS_HOST, port=REDIS_PORT)
+        pubsub = r.pubsub()
+        pubsub.subscribe(RESULTS_CHANNEL)
+        
+        log(f"📡 Subscribed to {RESULTS_CHANNEL}, collecting for {timeout}s...")
+        
+        while time.time() - start_time < timeout:
+            message = pubsub.get_message(timeout=1)
+            
+            if message and message['type'] == 'message':
+                try:
+                    data = json.loads(message['data'])
+                    
+                    if data.get('type') == 'swarm_result':
+                        tid = data.get('task_id', 'unknown')
+                        instance = data.get('instance', 'unknown')
+                        result = data.get('result', {})
+                        
+                        # Filter by task_id if specified
+                        if task_id and tid != task_id:
+                            continue
+                        
+                        results_by_task[tid].append({
+                            'instance': instance,
+                            'result': result,
+                            'timestamp': data.get('timestamp')
+                        })
+                        
+                        status_icon = "✅" if result.get('status') == 'completed' else "⚠️"
+                        log(f"{status_icon} Result from {instance} for task {tid[:8]}...: v_instance={result.get('v_instance', 'N/A')}")
+                        
+                        # If waiting for specific task and found it, exit early
+                        if task_id and tid == task_id:
+                            break
+                            
+                except json.JSONDecodeError:
+                    log(f"⚠️ Invalid JSON received: {message['data'][:100]}")
+                except Exception as e:
+                    log(f"⚠️ Error processing message: {e}")
+        
+        pubsub.unsubscribe()
+        
+    except Exception as e:
+        log(f"❌ Collection error: {e}")
+    
+    return dict(results_by_task)
+
+
+def display_summary(results: dict):
+    """Display summary of collected results."""
+    if not results:
+        log("📊 No results collected")
+        return
+    
+    log("")
+    log("=" * 60)
+    log("📊 COLLECTION SUMMARY")
+    log("=" * 60)
+    
+    total_tasks = len(results)
+    total_results = sum(len(r) for r in results.values())
+    
+    log(f"Tasks tracked: {total_tasks}")
+    log(f"Total results: {total_results}")
+    log("")
+    
+    for task_id, task_results in results.items():
+        log(f"Task: {task_id}")
+        
+        for tr in task_results:
+            inst = tr['instance']
+            res = tr['result']
+            status = res.get('status', 'unknown')
+            v_inst = res.get('v_instance', 'N/A')
+            
+            icon = "✅" if status == 'completed' else "⚠️" if status == 'partial' else "❌"
+            log(f"  {icon} {inst}: status={status}, v_instance={v_inst}")
+            
+            metrics = res.get('metrics', {})
+            if metrics:
+                for key, value in metrics.items():
+                    log(f"      {key}: {value}")
+        
+        log("")
+    
+    log("=" * 60)
+
+
+def save_results(results: dict, filename: str = None):
+    """Save results to file."""
+    if not filename:
+        timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+        filename = f'swarm_results_{timestamp}.json'
+    
+    filepath = os.path.join('/tmp', filename)
+    
+    with open(filepath, 'w') as f:
+        json.dump(results, f, indent=2, ensure_ascii=False)
+    
+    log(f"💾 Results saved to {filepath}")
+    return filepath
+
+
+def main():
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='Collect swarm task results')
+    parser.add_argument('--timeout', '-t', type=int, default=60,
+                        help='Collection timeout in seconds (default: 60)')
+    parser.add_argument('--task-id', type=str,
+                        help='Wait for specific task ID')
+    parser.add_argument('--save', '-s', action='store_true',
+                        help='Save results to file')
+    parser.add_argument('--quiet', '-q', action='store_true',
+                        help='Minimal output')
+    
+    args = parser.parse_args()
+    
+    if args.task_id:
+        log(f"🔍 Waiting for task: {args.task_id}")
+    
+    results = collect_results(args.timeout, args.task_id)
+    
+    if not args.quiet:
+        display_summary(results)
+    
+    if args.save:
+        save_results(results)
+    
+    # Output JSON for piping
+    print(json.dumps(results, indent=2))
+    
+    sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

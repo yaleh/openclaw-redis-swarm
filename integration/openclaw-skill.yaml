@@ -1,0 +1,58 @@
+name: redis-swarm
+version: 1.0.0
+description: Distributed task orchestration using Redis
+author: Yale Huang
+license: MIT
+
+# Skill configuration for OpenClaw integration
+config:
+  redis_host: 172.21.0.9
+  redis_port: 6379
+  instances:
+    - inst-1
+    - inst-2
+    - inst-3
+  
+  # Task type definitions
+  task_types:
+    health-check:
+      description: System health verification
+      timeout: 30
+    docker-network:
+      description: Network latency measurement
+      timeout: 60
+    bash:
+      description: Shell command execution
+      timeout: 300
+    llm-cli:
+      description: OpenClaw LLM invocation
+      timeout: 120
+
+# Commands exposed to OpenClaw
+commands:
+  dispatch:
+    description: Dispatch a task to instance(s)
+    usage: dispatch <task-type> to <instance|all>
+    examples:
+      - dispatch health-check to all
+      - dispatch docker-network to inst-1
+  
+  collect:
+    description: Collect results from tasks
+    usage: collect results for <task-id>...
+    examples:
+      - collect results for abc-123 def-456
+  
+  status:
+    description: Query task or queue status
+    usage: status [task <id>|queue <instance>]
+    examples:
+      - status task abc-123
+      - status queue inst-1
+
+# Auto-discovery
+entry_points:
+  dispatcher: src/dispatcher.py
+  worker: src/worker_async.py
+  status: src/status.py
+  collect: src/collect.py
